@@ -6,6 +6,8 @@ import { PDF_MIME_TYPE, modelApiSupportsPdfAttachments } from './chat-attachment
 import { snapshotChatEmbeds } from './chat-embeds';
 import type { ChatEmbeds } from '@gadgets/workshop-shared/api';
 import { canInlineChatAttachmentImage, decodeChatAttachmentText, isAllowedChatAttachmentImageMimeType, MAX_INLINE_ATTACHMENT_BYTES, MAX_INLINE_ATTACHMENTS, MAX_INLINE_ATTACHMENTS_TOTAL_BYTES, MAX_INLINE_MESSAGE_BYTES, MAX_INLINE_REPLAY_BYTES } from './chat-attachment-validation';
+import type { CodeModeImage } from "./code-mode-output";
+import { MAX_AGENT_IMAGE_BYTES } from "@gadgets/workshop-shared/png";
 import { AgentCatalog } from '@gadgets/workshop-shared/gatekeeper';
 import { createWorkshopLogger, obsContext } from "./observability";
 import { createTracer } from "@gadgets/observability/tracing";
@@ -633,7 +635,8 @@ export interface AgentHooks {
                    initiator: AiChatAuthorInfo, initiatorModelId: string,
                    bindings: Record<string, ChatBindingEntry>,
                    onOutputText?: (delta: string) => void,
-                   worktreeTurn?: WorktreeTurnAccess, stopSignal?: AbortSignal): Promise<string>;
+                   worktreeTurn?: WorktreeTurnAccess, stopSignal?: AbortSignal,
+                   onImage?: (image: CodeModeImage) => void): Promise<string>;
   consumeCapturedActions(chatId: number)
       : {actions: number[], accessedGadget: boolean, awaitDecision: boolean} | undefined;
   emitChatStreamEvent(chatId: number, event: AiChatStreamEvent): void;
@@ -2713,7 +2716,7 @@ async function runAgentPass(
             // Recreate the tool output: the exact text the model sees (or, for readFile, its
             // content parts, which may include an image), plus the error flag.
             // TODO: Refactor so that we're not duplicating tool implementations...
-            let toolOutput: {text: string, isError?: boolean} |
+            let toolOutput: {text: string, isError?: boolean, images?: (TextContent | ImageContent)[]} |
                 {content: (TextContent | ImageContent)[], isError?: undefined};
             try {
               if (toolCall.error) {
@@ -2919,6 +2922,25 @@ async function runAgentPass(
                 }
                 case "executeCode":
                   toolOutput = {text: toolCall.output!};
+                  if (handle.model.input.includes("image") && toolCall.images?.length) {
+                    // The images are also the agent message's attachments, so they share the
+                    // attachments' inline limits: one past them is named instead of shown.
+                    toolOutput.images = await Promise.all(toolCall.images.map(
+                        async (image): Promise<TextContent | ImageContent> => {
+                      if (!inlineAttachmentIds.has(image.id)) {
+                        let marker: TextContent = {type: "text", text: `${image.name ?? "image.png"}: ` +
+                            "image not shown to you: past the limits on the images and PDFs one " +
+                            "request can carry."};
+                        if (unreadAttachmentIds.has(image.id)) unreadParts.add(marker);
+                        return marker;
+                      }
+                      return {
+                        type: "image",
+                        data: (await hooks.getChatAttachmentData(chatId, image.id)).toBase64(),
+                        mimeType: image.mimeType,
+                      };
+                    }));
+                  }
                   break;
                 case "giveUp":
                   // Obsolete tool: no longer offered, replayed for old chat logs only.
@@ -2988,7 +3010,8 @@ async function runAgentPass(
               toolCallId: toolCall.toolCallId,
               toolName: toolCall.toolName,
               content: "content" in toolOutput
-                  ? toolOutput.content : [{type: "text", text: toolOutput.text}],
+                  ? toolOutput.content
+                  : [{type: "text", text: toolOutput.text}, ...(toolOutput.images ?? [])],
               isError: toolOutput.isError ?? false,
               timestamp: msgTimestamp,
             });
@@ -3337,6 +3360,8 @@ async function runAgentPass(
   // needs (the error text, plus e.g. observedCodeVersion) here before rethrowing.
   // Success-path notes ride the tool result's `details` instead.
   let toolCallNotes = new Map<string, Partial<AiToolCall>>();
+  let codeImageBytes = 0;
+  let codeImageCount = 0;
 
   // Renders a thrown tool error exactly the way pi renders it into the live error tool result
   // (an Error contributes its message, anything else is stringified), so the persisted `error`
@@ -3703,7 +3728,7 @@ async function runAgentPass(
         "in the system prompt or chosen when creating it.",
   });
 
-  // The images readFile has shown in the current step, and their bytes.
+  // The images readFile and executeCode have shown in the current step, and their bytes.
   let stepImages = 0, stepImageBytes = 0;
   let tools: Record<string, AgentTool> = {
     readFile: defineTool({
@@ -4296,7 +4321,7 @@ async function runAgentPass(
               "which exports a single async function, like so:\n" +
               "\n" +
               "```\n" +
-              "export default async function(self, env, ctx) {\n" +
+              "export default async function(self, env, ctx, output) {\n" +
               "  // ... code to execute ...\n" +
               "}\n" +
               "```\n" +
@@ -4304,7 +4329,11 @@ async function runAgentPass(
               "`env` and `ctx` are the usual objects passed to Cloudflare Workers event " +
               "handlers. `env` contains the bindings, and `ctx` contains various functions " +
               "and information related to the execution context. `self` is a magic object " +
-              "that points back to this chat thread.",
+              "that points back to this chat thread. `output.image({mimeType: \"image/png\", " +
+              "content: pngBytes, name: \"preview.png\"})` displays an image in chat and returns " +
+              "it to image-capable models. Await the call. Supply PNG bytes from a binding, " +
+              "not base64 or a URL. Images are limited to 1 MiB, 8 megapixels, width 4096 and " +
+              "height 8192. Emit at most four images and 1 MiB total per step.",
         }),
       }),
       execute: async (toolCallId, {code}) => {
@@ -4320,6 +4349,7 @@ async function runAgentPass(
                 "step ends. End this response and call executeCode again in your next step.");
           }
 
+          const images: CodeModeImage[] = [];
           let output: string;
           try {
             output = await hooks.executeCodeMode(
@@ -4329,14 +4359,37 @@ async function runAgentPass(
                   toolCallId,
                   delta,
                 }),
-                worktreeTurnAccess, abortSignal);
+                worktreeTurnAccess, abortSignal,
+                image => {
+                  if (codeImageCount >= 4 ||
+                      codeImageBytes + image.content.byteLength > MAX_AGENT_IMAGE_BYTES) {
+                    throw new Error("Emit at most four images and 1 MiB total per agent step.");
+                  }
+                  codeImageCount++;
+                  codeImageBytes += image.content.byteLength;
+                  images.push(image);
+                });
           } finally {
             // The buffer was empty when the execution started (above), so whatever it holds
             // now is the execution's.
             executedCodeChangedFiles =
                 stepBuffer.changes.length > 0 || stepBuffer.reRoots.size > 0;
           }
-          return toolResult(`${output}`, {output: `${output}`} as Partial<AiToolCall>);
+          output = `${output}`;
+          const imageParts: ImageContent[] = handle.model.input.includes("image")
+            ? images.map(image => ({ type: "image", mimeType: image.mimeType, data: image.content.toBase64() }))
+            : [];
+          // The images join the step's inline ones (see `finishTurn`).
+          stepImages += imageParts.length;
+          for (let image of imageParts.length > 0 ? images : []) stepImageBytes += image.content.byteLength;
+          if (images.length > 0) {
+            output += `\nImages: ${images.map(image => image.name ?? "image.png").join(", ")}.`;
+            if (imageParts.length === 0) output += " This model does not support image input; the images are visible to the user.";
+          }
+          return {
+            content: [{ type: "text" as const, text: output }, ...imageParts],
+            details: { output, images: images.map(({ content: _content, ...reference }) => reference) },
+          };
         } catch (error) {
           toolCallNotes.set(toolCallId, {
             error: toolErrorText(error)
@@ -4732,6 +4785,8 @@ async function runAgentPass(
         answerText = "";
         embeds = {};
         toolCallNotes.clear();
+        codeImageBytes = 0;
+        codeImageCount = 0;
         executeCodeStreamManager.clear();
         break;
       }

@@ -1788,7 +1788,8 @@ function isAssistantMessageWithoutVisibleText(msg: AiChatMessage): msg is Extrac
     msg.type === "message" &&
     msg.author.type !== "user" &&
     !msg.message.trim() &&
-    !msg.reasoning?.trim()
+    !msg.reasoning?.trim() &&
+    !msg.attachments?.length
   );
 }
 
@@ -6473,6 +6474,14 @@ function ChatInterface({
                                     />
                                   )}
                                 </div>
+                              )}
+
+                              {msg.attachments && msg.attachments.length > 0 && (
+                                <ChatAttachmentGrid
+                                  attachments={msg.attachments}
+                                  loadContent={(attachment, signal, limit) =>
+                                    readChatAttachment(overseer, msg.chatId, attachment, signal, limit)}
+                                />
                               )}
 
                               {showActions && (
