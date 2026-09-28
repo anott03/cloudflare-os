@@ -63,6 +63,7 @@ import {
   type PinnedRepo,
 } from "./github-api";
 import { getBasePath, getBaseUrl, webhookOrigin, type Env } from "./github-env";
+import { CheckoutSpool } from "./checkout-spool";
 import {
   ACTIONS_APP_SLUG,
   MAX_CHECK_ENTRIES,
@@ -131,7 +132,6 @@ import {
   ZERO_OID,
   emptyPackBytes,
   buildGitFetchRequest,
-  demuxGitFetchResponse,
   pushGitRefUpdate,
   simulateBranchHead,
   validateBranchName,
@@ -220,7 +220,6 @@ import { obsContext } from "./observability.js";
 export { GitHubHookController, GitHubHookDriver } from "./github-hooks";
 
 const VENDOR_ID = "github";
-const MAX_CHECKOUT_BYTES = 64 << 20;
 
 const logger = obsContext.createLogger({
   component: "gatekeeper.github", vendorId: VENDOR_ID,
@@ -1552,6 +1551,17 @@ export class UserAccount extends DurableObject<Env> {
     async () => (await this.#creds.snapshot(this.#recovery.refresh, this.#recovery)).generation,
     { name: "access" });
 
+  #checkoutSpool = new CheckoutSpool(this.ctx.storage);
+
+  async spoolCheckoutPack(body: ReadableStream<Uint8Array>): Promise<ReadableStream<Uint8Array>> {
+    try {
+      return await this.#checkoutSpool.capture(async () => body);
+    } catch (error) {
+      await body.cancel().catch(() => {});
+      throw error;
+    }
+  }
+
   async setCallback(callback: Fetcher<GatekeeperConnectCallback>, initiationNonce: string,
                     requestedScopes?: string[], ephemeral?: boolean): Promise<void> {
     if (!this.#creds.stored()) {
@@ -1648,6 +1658,7 @@ export class UserAccount extends DurableObject<Env> {
     }
 
     await this.ctx.storage.deleteAlarm();
+    await this.#checkoutSpool.scheduleAlarm();
     return handoff;
   }
 
@@ -1718,6 +1729,8 @@ export class UserAccount extends DurableObject<Env> {
     // grant (used once to read the email for login).
     if (!this.#creds.stored() || this.ctx.storage.kv.get<boolean>("ephemeral")) {
       await this.ctx.storage.deleteAll();
+    } else {
+      await this.#checkoutSpool.alarm();
     }
   }
 
@@ -4370,13 +4383,15 @@ export class GitHubGatekeeperImpl extends DurableObject<Env, GitHubGatekeeperImp
       type: "commit",
       commitHistory: { kind: "depth", depth: 1 },
     });
-    const response = await this.#withApi(api =>
-      api.fetchGitUploadPack(this.ctx.props.owner, this.ctx.props.repo, body));
+    // As gitPull: addressed by the pinned repository's current name, and refused if a rename
+    // moved that name while GitHub answered.
+    const response = await this.#withApi(api => this.#gitRequest(
+      (owner, repo) => api.fetchGitUploadPack(owner, repo, body), { confirm: true }));
     if (!response.ok || response.body === null) {
       await response.body?.cancel();
       throw new Error("GitHub did not return a checkout pack.");
     }
-    return demuxGitFetchResponse(response.body, MAX_CHECKOUT_BYTES);
+    return this.#userAccount().spoolCheckoutPack(response.body);
   }
 
   async applyAction(actionId: number, cache: RpcStub<GitCache>): Promise<void> {
@@ -6847,7 +6862,7 @@ export class GitHubRepoSessionImpl extends RpcTarget implements GitHubRepoSessio
     if (fromCache) {
       throw new Error("This revision is not yet confirmed on GitHub. Export an applied revision.");
     }
-    await this.#approvalQueue.authorizeObservation({
+    await this.#gatekeeper.authorizeRead(this.#approvalQueue, {
       title: `Export repository checkout ${id.slice(0, 12)}`,
       description: `Read the complete file tree at commit ${id} for a development sandbox, ` +
         "including binary files and symlink targets. GitHub credentials are not exported.",

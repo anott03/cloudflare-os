@@ -10,7 +10,7 @@
 
 import { DurableObject, RpcStub, RpcTarget, WorkerEntrypoint, restore } from "cloudflare:workers";
 import type {
-  AccountDescription, ActionKind, ConnectHandoff, GatekeeperUser, GitCache, HookController,
+  AccountDescription, ActionKind, ApprovalQueue, ConnectHandoff, GatekeeperUser, GitCache, HookController,
   HookDescription, GitPullHints, GitPullTransfer,
 } from "@gadgets/workshop-shared/gatekeeper";
 import type { ActionPresentation } from "@gadgets/gatekeeper-kit/actions";
@@ -19,6 +19,8 @@ import type { GitHubHookParams } from "../../src/github-hooks.js";
 import type {
   Cursor,
   GitHubBranchSummary,
+  GitHubCheckout,
+  GitHubRepo as GitHubRepoSession,
   GitHubCommitDetails,
   GitHubCommitFilter,
   GitHubCommitSummary,
@@ -292,6 +294,17 @@ export class TestHooks extends DurableObject<Cloudflare.Env> {
     const user = (this.ctx.exports as unknown as TestExports)
       .GatekeeperUserImpl({ props: { userObjectId: "unused" } });
     return await outcome(async () => (await user.getGatekeeperClassFor(url)).resource.urlPattern);
+  }
+
+  async exportCheckout(
+    facetName: string, props: GatekeeperProps, queue: RpcStub<ApprovalQueue>, ref: string,
+  ): Promise<Outcome<GitHubCheckout>> {
+    return outcome(async () => {
+      if (props.resourceKind !== "repo") throw new Error("Expected a repository");
+      // SAFETY: repo-scoped startSession returns a repository session over Workers RPC.
+      using session = await this.#gatekeeper(facetName, props).startSession(queue) as unknown as GitHubRepoSession & Disposable;
+      return await session.exportCheckout(ref);
+    });
   }
 
   async preparePush(
