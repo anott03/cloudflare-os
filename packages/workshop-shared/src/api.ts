@@ -3713,7 +3713,8 @@ export type CloudflareAccountOption = {
  * model behind each request (see AUTO_ROUTER_MODEL_ID); it exists only inside a gateway.
  */
 export type AiModelProvider =
-    "openai" | "anthropic" | "google" | "cloudflare" | "ollama" | "cloudflare-auto-router";
+    "openai" | "anthropic" | "google" | "cloudflare" | "ollama" | "cloudflare-auto-router"
+    | "chatgpt";
 
 /** The model ID of AI Gateway's Auto Router, the one model of "cloudflare-auto-router". */
 export const AUTO_ROUTER_MODEL_ID = "cloudflare/auto";
@@ -4217,6 +4218,14 @@ const SUGGESTED_MODEL_CATALOG = {
   },
   "ollama": {
   },
+  // OpenAI models reached with a Sign in with ChatGPT token from the user's connected ChatGPT
+  // gatekeeper, billed to their ChatGPT subscription. The subscription serves a smaller window
+  // than the API key does.
+  "chatgpt": {
+    "gpt-6.1-sol": {name: "GPT-6.1 Sol (ChatGPT)", contextWindow: 500000, outputLimit: 128000},
+    "gpt-6-luna": {name: "GPT-6 Luna (ChatGPT)", contextWindow: 272000, outputLimit: 128000},
+    "gpt-6-astra": {name: "GPT-6 Astra (ChatGPT)", contextWindow: 272000, outputLimit: 128000},
+  },
 } satisfies Record<AiModelProvider, Record<string, SuggestedModel>>;
 
 /**
@@ -4234,6 +4243,14 @@ export type SuggestedModelId<P extends AiModelProvider = AiModelProvider> =
 export function modelKind(provider: string, model: string): ModelKind {
   return SUGGESTED_MODELS[provider as AiModelProvider]?.[model]?.kind ?? "language";
 }
+
+/**
+ * Providers whose models run on credentials from one of the user's connected gatekeeper accounts
+ * rather than through AI Gateway or a key in the model config. A user adds their models even on an
+ * AI Gateway deployment, and the gateway never serves them.
+ */
+export const CONNECTED_ACCOUNT_PROVIDERS: ReadonlySet<string> =
+    new Set<AiModelProvider>(["chatgpt"]);
 
 /**
  * Metadata about a workspace (one Overseer DO and everything in it). Includes everything needed

@@ -1,4 +1,5 @@
 import {
+  CONNECTED_ACCOUNT_PROVIDERS,
   SUGGESTED_MODELS,
   modelKind,
   type AiChatAuthorInfo,
@@ -58,6 +59,7 @@ export const PROVIDER_NAMES: Record<AiModelProvider, string> = {
   cloudflare: 'Cloudflare Workers AI',
   ollama: 'Ollama',
   'cloudflare-auto-router': 'AI Gateway Auto Router',
+  chatgpt: 'ChatGPT subscription',
 }
 
 /** Where Ollama runs on the user’s own machine, unless they moved it. */
@@ -71,11 +73,13 @@ export const userModelsAllowed = (info: AiGatewayInfo) => !info.enabled || info.
 
 /**
  * The providers a model can be added under. The Auto Router's one model is the deployment's alone,
- * and with AI Gateway only the providers it enables can be used.
+ * and with AI Gateway only the providers it enables can be used. A ChatGPT subscription's models
+ * need a ChatGPT connection, which only the Workshop's add-model dialog starts so far.
  */
 export const providerChoices = (info: AiGatewayInfo): AiModelProvider[] =>
   (Object.keys(SUGGESTED_MODELS) as AiModelProvider[]).filter((provider) =>
-    provider !== 'cloudflare-auto-router' && (!info.enabled || info.enabledProviders.includes(provider)))
+    provider !== 'cloudflare-auto-router' && !CONNECTED_ACCOUNT_PROVIDERS.has(provider) &&
+    (!info.enabled || info.enabledProviders.includes(provider)))
 
 /**
  * The models the Workshop knows of a provider, offered by name, that can chat. None with AI
